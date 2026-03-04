@@ -12,10 +12,15 @@ const __dirname = path.dirname(__filename);
 // Check for tokens in environment variables
 let accessToken = process.env.MSTODO_ACCESS_TOKEN;
 let refreshToken = process.env.MSTODO_REFRESH_TOKEN;
+let expiresAt: number | undefined;
 
-// Define token file path
-const TOKEN_FILE_PATH = process.env.MSTODO_TOKEN_FILE || 
-                         path.join(process.cwd(), 'tokens.json');
+// Define token file path — prefer env var, then look next to the script, then cwd
+const TOKEN_FILE_PATH = process.env.MSTODO_TOKEN_FILE ||
+                         (() => {
+                           const scriptDir = path.join(__dirname, '..', 'tokens.json');
+                           if (fs.existsSync(scriptDir)) return scriptDir;
+                           return path.join(process.cwd(), 'tokens.json');
+                         })();
 
 // Log startup info
 console.error('Microsoft Todo MCP CLI');
@@ -26,16 +31,19 @@ if ((!accessToken || !refreshToken) && fs.existsSync(TOKEN_FILE_PATH)) {
   try {
     console.error('Reading tokens from file...');
     const tokenData = JSON.parse(fs.readFileSync(TOKEN_FILE_PATH, 'utf8'));
-    
-    // If we found tokens in the file, use them
+
     if (!accessToken && tokenData.accessToken) {
       accessToken = tokenData.accessToken;
       console.error('Using access token from file');
     }
-    
+
     if (!refreshToken && tokenData.refreshToken) {
       refreshToken = tokenData.refreshToken;
       console.error('Using refresh token from file');
+    }
+
+    if (tokenData.expiresAt) {
+      expiresAt = tokenData.expiresAt;
     }
   } catch (error) {
     const errorMessage = error instanceof Error ? error.message : String(error);
@@ -44,10 +52,11 @@ if ((!accessToken || !refreshToken) && fs.existsSync(TOKEN_FILE_PATH)) {
 }
 
 // Start the MCP server with the available tokens
-startServer({ 
-  accessToken, 
+startServer({
+  accessToken,
   refreshToken,
-  tokenFilePath: TOKEN_FILE_PATH
+  tokenFilePath: TOKEN_FILE_PATH,
+  expiresAt
 }).catch(error => {
   const errorMessage = error instanceof Error ? error.message : String(error);
   console.error('Error starting server:', errorMessage);

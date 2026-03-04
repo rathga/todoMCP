@@ -2,14 +2,14 @@ import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { StdioServerTransport } from "@modelcontextprotocol/sdk/server/stdio.js";
 import { z } from "zod";
 import { readFileSync, writeFileSync, existsSync } from "fs";
-import { join } from "path";
+import { join, dirname } from "path";
+import { fileURLToPath } from "url";
 import dotenv from "dotenv";
 
-// Load environment variables
-dotenv.config();
-
-// Log the current working directory
-console.error('Current working directory:', process.cwd());
+// Resolve .env relative to the script location (not cwd, which may differ under Claude Desktop)
+const __filename = fileURLToPath(import.meta.url);
+const __dirname = dirname(__filename);
+dotenv.config({ path: join(__dirname, '..', '.env') });
 
 // Microsoft Graph API endpoints
 const MS_GRAPH_BASE = "https://graph.microsoft.com/v1.0";
@@ -33,6 +33,7 @@ interface ServerConfig {
   accessToken?: string;
   refreshToken?: string;
   tokenFilePath?: string;
+  expiresAt?: number;
 }
 
 // Set default token file path - can be overridden
@@ -70,9 +71,10 @@ function writeTokens(tokenData: TokenData): void {
 // Global token state
 let currentAccessToken: string | null = null;
 let currentRefreshToken: string | null = null;
+let currentTokenExpiresAt: number = 0;
 
 // Helper function for making Microsoft Graph API requests
-async function makeGraphRequest<T>(url: string, token: string, method = "GET", body?: any): Promise<T | null> {
+async function makeGraphRequest<T>(url: string, token: string, method = "GET", body?: any, isRetry = false): Promise<T | null> {
   const headers = {
     "User-Agent": USER_AGENT,
     "Accept": "application/json",
@@ -81,9 +83,9 @@ async function makeGraphRequest<T>(url: string, token: string, method = "GET", b
   };
 
   try {
-    const options: RequestInit = { 
-      method, 
-      headers 
+    const options: RequestInit = {
+      method,
+      headers
     };
 
     if (body && (method === "POST" || method === "PATCH")) {
@@ -91,27 +93,31 @@ async function makeGraphRequest<T>(url: string, token: string, method = "GET", b
     }
 
     console.error(`Making request to: ${url}`);
-    console.error(`Request options: ${JSON.stringify({
-      method,
-      headers: {
-        ...headers,
-        Authorization: 'Bearer [REDACTED]'
-      }
-    })}`);
 
     const response = await fetch(url, options);
-    
+
     if (!response.ok) {
       const errorText = await response.text();
       console.error(`HTTP error! status: ${response.status}, body: ${errorText}`);
-      
+
+      // On 401, try refreshing the token and retry once
+      if (response.status === 401 && !isRetry) {
+        console.error('Got 401, attempting token refresh and retry...');
+        currentAccessToken = null;
+        currentTokenExpiresAt = 0;
+        const newToken = await getAccessToken();
+        if (newToken) {
+          return makeGraphRequest<T>(url, newToken, method, body, true);
+        }
+      }
+
       // Check for the specific MailboxNotEnabledForRESTAPI error
       if (errorText.includes('MailboxNotEnabledForRESTAPI')) {
         console.error(`
 =================================================================
 ERROR: MailboxNotEnabledForRESTAPI
 
-The Microsoft To Do API is not available for personal Microsoft accounts 
+The Microsoft To Do API is not available for personal Microsoft accounts
 (outlook.com, hotmail.com, live.com, etc.) through the Graph API.
 
 This is a limitation of the Microsoft Graph API, not an authentication issue.
@@ -121,15 +127,14 @@ You can still use Microsoft To Do through the web interface or mobile apps,
 but API access is restricted for personal accounts.
 =================================================================
         `);
-        
+
         throw new Error("Microsoft To Do API is not available for personal Microsoft accounts. See console for details.");
       }
-      
+
       throw new Error(`HTTP error! status: ${response.status}, body: ${errorText}`);
     }
-    
+
     const data = await response.json();
-    console.error(`Response received: ${JSON.stringify(data).substring(0, 200)}...`);
     return data as T;
   } catch (error) {
     console.error("Error making Graph API request:", error);
@@ -139,8 +144,9 @@ but API access is restricted for personal accounts.
 
 // Refresh token function
 async function refreshAccessToken(refreshToken: string): Promise<TokenData | null> {
-  const tokenEndpoint = `https://login.microsoftonline.com/consumers/oauth2/v2.0/token`;
-  
+  const tenant = process.env.TENANT_ID || "consumers";
+  const tokenEndpoint = `https://login.microsoftonline.com/${tenant}/oauth2/v2.0/token`;
+
   const formData = new URLSearchParams({
     client_id: process.env.CLIENT_ID || "",
     client_secret: process.env.CLIENT_SECRET || "",
@@ -177,7 +183,8 @@ async function refreshAccessToken(refreshToken: string): Promise<TokenData | nul
     // Update global token state
     currentAccessToken = tokenData.accessToken;
     currentRefreshToken = tokenData.refreshToken;
-    
+    currentTokenExpiresAt = tokenData.expiresAt;
+
     // Save the new tokens
     writeTokens(tokenData);
     
@@ -192,10 +199,23 @@ async function refreshAccessToken(refreshToken: string): Promise<TokenData | nul
 async function getAccessToken(): Promise<string | null> {
   try {
     console.error('getAccessToken called');
-    
-    // First check if we have a valid current access token in memory
+
+    // Check if we have a valid (non-expired) access token in memory
     if (currentAccessToken) {
-      return currentAccessToken;
+      if (currentTokenExpiresAt > 0 && Date.now() > currentTokenExpiresAt) {
+        console.error('In-memory token expired, attempting refresh...');
+        if (currentRefreshToken) {
+          const newTokenData = await refreshAccessToken(currentRefreshToken);
+          if (newTokenData) {
+            console.error('Token refreshed successfully from in-memory refresh token');
+            return newTokenData.accessToken;
+          }
+        }
+        // Clear expired token and fall through to file-based logic
+        currentAccessToken = null;
+      } else {
+        return currentAccessToken;
+      }
     }
     
     // Check for tokens in environment variables or file
@@ -1435,10 +1455,15 @@ export async function startServer(config?: ServerConfig): Promise<void> {
       currentAccessToken = config.accessToken;
       console.error('Access token set from config');
     }
-    
+
     if (config?.refreshToken) {
       currentRefreshToken = config.refreshToken;
       console.error('Refresh token set from config');
+    }
+
+    if (config?.expiresAt) {
+      currentTokenExpiresAt = config.expiresAt;
+      console.error(`Token expires at: ${new Date(config.expiresAt).toLocaleString()}`);
     }
     
     // Check if using a personal Microsoft account and show warning if needed
