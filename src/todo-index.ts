@@ -434,7 +434,6 @@ interface Task {
   lastModifiedDateTime?: string;
   isReminderOn?: boolean;
   hasAttachments?: boolean;
-  orderHint?: string;
   body?: {
     content: string;
     contentType: string;
@@ -921,14 +920,13 @@ server.tool(
 
 server.tool(
   "move-task",
-  "Move a Microsoft Todo task within a list (reorder) or between lists. MS Graph does not allow changing a task's parent list via PATCH, so this performs a full-fidelity copy (title, body, dates, importance, categories, recurrence, orderHint) plus all checklist items into the target list, then deletes the source. If the target-list create fails, the source is left untouched. If the source delete fails after a successful create, the new task is preserved and the response warns so you can clean up manually.",
+  "Move a Microsoft Todo task within a list or between lists. MS Graph does not allow changing a task's parent list via PATCH, so this performs a full-fidelity copy (title, body, dates, importance, categories, recurrence) plus all checklist items into the target list, then deletes the source. NOTE: MS Graph does not expose orderHint on todoTask, so task ordering cannot be controlled — newly-created tasks land at the top of the target list (which is the default MS Todo placement). Use this with sourceListId == targetListId to bump a task to the top of its list. If the target-list create fails, the source is left untouched. If the source delete fails after a successful create, the new task is preserved and the response warns so you can clean up manually.",
   {
     sourceListId: z.string().describe("ID of the list the task currently lives in"),
     taskId: z.string().describe("ID of the task to move"),
-    targetListId: z.string().describe("ID of the list to move the task to — may equal sourceListId to reorder in place"),
-    orderHint: z.string().optional().describe("Optional orderHint for the new task's position in the target list. Omit to preserve the source's orderHint; pass empty string to reset to default placement.")
+    targetListId: z.string().describe("ID of the list to move the task to — may equal sourceListId to bump the task to the top of its list")
   },
-  async ({ sourceListId, taskId, targetListId, orderHint }) => {
+  async ({ sourceListId, taskId, targetListId }) => {
     try {
       const token = await getAccessToken();
       if (!token) {
@@ -966,8 +964,6 @@ server.tool(
       if (source.categories && source.categories.length) newBody.categories = source.categories;
       const recurrence = (source as any).recurrence;
       if (recurrence) newBody.recurrence = recurrence;
-      if (orderHint !== undefined) newBody.orderHint = orderHint;
-      else if (source.orderHint) newBody.orderHint = source.orderHint;
 
       // 4. Create in target list.
       const created = await makeGraphRequest<Task>(
@@ -1159,10 +1155,9 @@ server.tool(
     isReminderOn: z.boolean().optional().describe("Whether to enable reminder for this task"),
     reminderDateTime: z.string().optional().describe("New reminder date and time in ISO format"),
     status: z.enum(["notStarted", "inProgress", "completed", "waitingOnOthers", "deferred"]).optional().describe("New status of the task"),
-    categories: z.array(z.string()).optional().describe("New categories associated with the task"),
-    orderHint: z.string().optional().describe("OData orderHint string controlling task position in the list. Pass an empty string to reset to the default. To move task B between A and C, set B's orderHint to a value that sorts between A.orderHint and C.orderHint (reverse-lexicographic, descending). See https://learn.microsoft.com/graph/api/resources/todotask")
+    categories: z.array(z.string()).optional().describe("New categories associated with the task")
   },
-  async ({ listId, taskId, title, body, dueDateTime, startDateTime, importance, isReminderOn, reminderDateTime, status, categories, orderHint }) => {
+  async ({ listId, taskId, title, body, dueDateTime, startDateTime, importance, isReminderOn, reminderDateTime, status, categories }) => {
     try {
       const token = await getAccessToken();
       if (!token) {
@@ -1241,10 +1236,6 @@ server.tool(
       
       if (categories !== undefined) {
         taskBody.categories = categories;
-      }
-
-      if (orderHint !== undefined) {
-        taskBody.orderHint = orderHint;
       }
 
       // Make sure we have at least one property to update
