@@ -920,6 +920,116 @@ server.tool(
 );
 
 server.tool(
+  "move-task",
+  "Move a Microsoft Todo task within a list (reorder) or between lists. MS Graph does not allow changing a task's parent list via PATCH, so this performs a full-fidelity copy (title, body, dates, importance, categories, recurrence, orderHint) plus all checklist items into the target list, then deletes the source. If the target-list create fails, the source is left untouched. If the source delete fails after a successful create, the new task is preserved and the response warns so you can clean up manually.",
+  {
+    sourceListId: z.string().describe("ID of the list the task currently lives in"),
+    taskId: z.string().describe("ID of the task to move"),
+    targetListId: z.string().describe("ID of the list to move the task to — may equal sourceListId to reorder in place"),
+    orderHint: z.string().optional().describe("Optional orderHint for the new task's position in the target list. Omit to preserve the source's orderHint; pass empty string to reset to default placement.")
+  },
+  async ({ sourceListId, taskId, targetListId, orderHint }) => {
+    try {
+      const token = await getAccessToken();
+      if (!token) {
+        return { content: [{ type: "text", text: "Failed to authenticate with Microsoft API" }] };
+      }
+
+      // 1. Fetch full source task.
+      const source = await makeGraphRequest<Task>(
+        `${MS_GRAPH_BASE}/me/todo/lists/${sourceListId}/tasks/${taskId}`,
+        token
+      );
+      if (!source) {
+        const err = consumeLastGraphError();
+        return { content: [{ type: "text", text: `Failed to read source task ${taskId} from list ${sourceListId}${err ? `\n${err}` : ''}` }] };
+      }
+
+      // 2. Fetch checklist items (subtasks). Missing/empty is fine.
+      const checklist = await makeGraphRequest<{ value: ChecklistItem[] }>(
+        `${MS_GRAPH_BASE}/me/todo/lists/${sourceListId}/tasks/${taskId}/checklistItems`,
+        token
+      );
+      consumeLastGraphError();
+      const checklistItems = checklist?.value ?? [];
+
+      // 3. Copy writable fields into the new task body.
+      const newBody: any = { title: source.title };
+      if (source.body) newBody.body = source.body;
+      if (source.dueDateTime) newBody.dueDateTime = source.dueDateTime;
+      if (source.startDateTime) newBody.startDateTime = source.startDateTime;
+      if (source.reminderDateTime) newBody.reminderDateTime = source.reminderDateTime;
+      if (source.isReminderOn !== undefined) newBody.isReminderOn = source.isReminderOn;
+      if (source.completedDateTime) newBody.completedDateTime = source.completedDateTime;
+      if (source.importance) newBody.importance = source.importance;
+      if (source.status) newBody.status = source.status;
+      if (source.categories && source.categories.length) newBody.categories = source.categories;
+      const recurrence = (source as any).recurrence;
+      if (recurrence) newBody.recurrence = recurrence;
+      if (orderHint !== undefined) newBody.orderHint = orderHint;
+      else if (source.orderHint) newBody.orderHint = source.orderHint;
+
+      // 4. Create in target list.
+      const created = await makeGraphRequest<Task>(
+        `${MS_GRAPH_BASE}/me/todo/lists/${targetListId}/tasks`,
+        token,
+        "POST",
+        newBody
+      );
+      if (!created) {
+        const err = consumeLastGraphError();
+        return { content: [{ type: "text", text: `Failed to create task in target list ${targetListId}. Source task ${taskId} was NOT deleted — no data lost.${err ? `\n${err}` : ''}` }] };
+      }
+
+      // 5. Copy checklist items into the new task.
+      const checklistWarnings: string[] = [];
+      for (const item of checklistItems) {
+        const copied = await makeGraphRequest<ChecklistItem>(
+          `${MS_GRAPH_BASE}/me/todo/lists/${targetListId}/tasks/${created.id}/checklistItems`,
+          token,
+          "POST",
+          { displayName: item.displayName, isChecked: item.isChecked }
+        );
+        if (!copied) {
+          const err = consumeLastGraphError();
+          checklistWarnings.push(`Failed to copy checklist item "${item.displayName}"${err ? `: ${err}` : ''}`);
+        }
+      }
+
+      // 6. Delete source. makeGraphRequest returns null on both 204 (success)
+      //    and failure, so distinguish via consumeLastGraphError().
+      await makeGraphRequest<null>(
+        `${MS_GRAPH_BASE}/me/todo/lists/${sourceListId}/tasks/${taskId}`,
+        token,
+        "DELETE"
+      );
+      const deleteErr = consumeLastGraphError();
+
+      const lines: string[] = [];
+      lines.push(`Moved task "${source.title}"`);
+      lines.push(`  from list: ${sourceListId}`);
+      lines.push(`  to list:   ${targetListId}`);
+      lines.push(`  new task ID: ${created.id}`);
+      if (checklistItems.length) {
+        lines.push(`  copied ${checklistItems.length - checklistWarnings.length}/${checklistItems.length} checklist items`);
+      }
+      if (checklistWarnings.length) {
+        lines.push(...checklistWarnings.map(w => `  WARNING: ${w}`));
+      }
+      if (deleteErr) {
+        lines.push(`  WARNING: source task was NOT deleted — manual cleanup needed in list ${sourceListId} for task ${taskId}: ${deleteErr}`);
+      } else {
+        lines.push(`  source task deleted`);
+      }
+
+      return { content: [{ type: "text", text: lines.join('\n') }] };
+    } catch (error) {
+      return { content: [{ type: "text", text: `Error moving task: ${error}` }] };
+    }
+  }
+);
+
+server.tool(
   "create-task",
   "Create a new task in a specific Microsoft Todo list. A task is the main todo item that can have a title, description, due date, and other properties.",
   {
