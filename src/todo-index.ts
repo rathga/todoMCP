@@ -74,6 +74,16 @@ let currentRefreshToken: string | null = null;
 let currentTokenExpiresAt: number = 0;
 
 // Helper function for making Microsoft Graph API requests
+// Most recent Graph failure detail (HTTP status + response body). Callers that
+// return graceful null on failure can pull this into their user-visible output
+// via consumeLastGraphError() so the actual Graph message is not lost.
+let lastGraphError: string | null = null;
+function consumeLastGraphError(): string | null {
+  const err = lastGraphError;
+  lastGraphError = null;
+  return err;
+}
+
 async function makeGraphRequest<T>(url: string, token: string, method = "GET", body?: any, isRetry = false): Promise<T | null> {
   const headers = {
     "User-Agent": USER_AGENT,
@@ -98,6 +108,7 @@ async function makeGraphRequest<T>(url: string, token: string, method = "GET", b
 
     if (!response.ok) {
       const errorText = await response.text();
+      lastGraphError = `HTTP ${response.status}: ${errorText}`;
       console.error(`HTTP error! status: ${response.status}, body: ${errorText}`);
 
       // On 401, try refreshing the token and retry once
@@ -137,9 +148,19 @@ but API access is restricted for personal accounts.
     const data = await response.json();
     return data as T;
   } catch (error) {
+    lastGraphError = error instanceof Error ? error.message : String(error);
     console.error("Error making Graph API request:", error);
     return null;
   }
+}
+
+// Normalize an OData $select value: trim whitespace per field, drop empties,
+// and guarantee `id` is present (Graph rejects todoTask $select that omits id
+// with an opaque 400 — auto-including it is a common-sense fix).
+function normalizeSelect(raw: string): string {
+  const fields = raw.split(',').map(s => s.trim()).filter(Boolean);
+  if (!fields.includes('id')) fields.unshift('id');
+  return fields.join(',');
 }
 
 // Refresh token function
@@ -727,7 +748,7 @@ server.tool(
       const queryParams = new URLSearchParams();
       
       if (filter) queryParams.append('$filter', filter);
-      if (select) queryParams.append('$select', select);
+      if (select) queryParams.append('$select', normalizeSelect(select));
       if (orderby) queryParams.append('$orderby', orderby);
       if (top !== undefined) queryParams.append('$top', top.toString());
       if (skip !== undefined) queryParams.append('$skip', skip.toString());
@@ -745,11 +766,12 @@ server.tool(
       );
       
       if (!response) {
+        const graphErr = consumeLastGraphError();
         return {
           content: [
             {
               type: "text",
-              text: `Failed to retrieve tasks for list: ${listId}`,
+              text: `Failed to retrieve tasks for list: ${listId}${graphErr ? `\n${graphErr}` : ''}`,
             },
           ],
         };
@@ -855,21 +877,19 @@ server.tool(
       }
 
       const queryParams = new URLSearchParams();
-      if (select) {
-        const cleaned = select.split(',').map(s => s.trim()).filter(Boolean).join(',');
-        if (cleaned) queryParams.append('$select', cleaned);
-      }
+      if (select) queryParams.append('$select', normalizeSelect(select));
       const queryString = queryParams.toString();
       const url = `${MS_GRAPH_BASE}/me/todo/lists/${listId}/tasks/${taskId}${queryString ? '?' + queryString : ''}`;
 
       const response = await makeGraphRequest<Task>(url, token);
 
       if (!response) {
+        const graphErr = consumeLastGraphError();
         return {
           content: [
             {
               type: "text",
-              text: `Failed to retrieve task ${taskId} from list ${listId}`,
+              text: `Failed to retrieve task ${taskId} from list ${listId}${graphErr ? `\n${graphErr}` : ''}`,
             },
           ],
         };
