@@ -945,9 +945,10 @@ server.tool(
     isReminderOn: z.boolean().optional().describe("Whether to enable reminder for this task"),
     reminderDateTime: z.string().optional().describe("New reminder date and time in ISO format"),
     status: z.enum(["notStarted", "inProgress", "completed", "waitingOnOthers", "deferred"]).optional().describe("New status of the task"),
-    categories: z.array(z.string()).optional().describe("New categories associated with the task")
+    categories: z.array(z.string()).optional().describe("New categories associated with the task"),
+    orderHint: z.string().optional().describe("OData orderHint string controlling task position in the list. Pass an empty string to reset to the default. To move task B between A and C, set B's orderHint to a value that sorts between A.orderHint and C.orderHint (reverse-lexicographic, descending). See https://learn.microsoft.com/graph/api/resources/todotask")
   },
-  async ({ listId, taskId, title, body, dueDateTime, startDateTime, importance, isReminderOn, reminderDateTime, status, categories }) => {
+  async ({ listId, taskId, title, body, dueDateTime, startDateTime, importance, isReminderOn, reminderDateTime, status, categories, orderHint }) => {
     try {
       const token = await getAccessToken();
       if (!token) {
@@ -1027,7 +1028,11 @@ server.tool(
       if (categories !== undefined) {
         taskBody.categories = categories;
       }
-      
+
+      if (orderHint !== undefined) {
+        taskBody.orderHint = orderHint;
+      }
+
       // Make sure we have at least one property to update
       if (Object.keys(taskBody).length === 0) {
         return {
