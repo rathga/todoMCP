@@ -394,6 +394,23 @@ interface Task {
     dateTime: string;
     timeZone: string;
   };
+  startDateTime?: {
+    dateTime: string;
+    timeZone: string;
+  };
+  reminderDateTime?: {
+    dateTime: string;
+    timeZone: string;
+  };
+  completedDateTime?: {
+    dateTime: string;
+    timeZone: string;
+  };
+  createdDateTime?: string;
+  lastModifiedDateTime?: string;
+  isReminderOn?: boolean;
+  hasAttachments?: boolean;
+  orderHint?: string;
   body?: {
     content: string;
     contentType: string;
@@ -808,6 +825,70 @@ server.tool(
           {
             type: "text",
             text: `Error fetching tasks: ${error}`,
+          },
+        ],
+      };
+    }
+  }
+);
+
+server.tool(
+  "get-task",
+  "Get full details for a single Microsoft Todo task, including the complete body.content. Prefer this over get-tasks when you need the full description, orderHint, or any field that get-tasks truncates or omits in its summary output.",
+  {
+    listId: z.string().describe("ID of the task list"),
+    taskId: z.string().describe("ID of the task to retrieve"),
+    select: z.string().optional().describe("Optional comma-separated OData $select to restrict returned fields (e.g., 'id,title,orderHint'). Whitespace is trimmed per field.")
+  },
+  async ({ listId, taskId, select }) => {
+    try {
+      const token = await getAccessToken();
+      if (!token) {
+        return {
+          content: [
+            {
+              type: "text",
+              text: "Failed to authenticate with Microsoft API",
+            },
+          ],
+        };
+      }
+
+      const queryParams = new URLSearchParams();
+      if (select) {
+        const cleaned = select.split(',').map(s => s.trim()).filter(Boolean).join(',');
+        if (cleaned) queryParams.append('$select', cleaned);
+      }
+      const queryString = queryParams.toString();
+      const url = `${MS_GRAPH_BASE}/me/todo/lists/${listId}/tasks/${taskId}${queryString ? '?' + queryString : ''}`;
+
+      const response = await makeGraphRequest<Task>(url, token);
+
+      if (!response) {
+        return {
+          content: [
+            {
+              type: "text",
+              text: `Failed to retrieve task ${taskId} from list ${listId}`,
+            },
+          ],
+        };
+      }
+
+      return {
+        content: [
+          {
+            type: "text",
+            text: JSON.stringify(response, null, 2),
+          },
+        ],
+      };
+    } catch (error) {
+      return {
+        content: [
+          {
+            type: "text",
+            text: `Error fetching task: ${error}`,
           },
         ],
       };
