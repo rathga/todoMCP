@@ -145,8 +145,11 @@ but API access is restricted for personal accounts.
       throw new Error(`HTTP error! status: ${response.status}, body: ${errorText}`);
     }
 
-    const data = await response.json();
-    return data as T;
+    // 204 No Content (common for DELETE/PATCH) has no body to parse.
+    if (response.status === 204) return null as unknown as T;
+    const text = await response.text();
+    if (!text) return null as unknown as T;
+    return JSON.parse(text) as T;
   } catch (error) {
     lastGraphError = error instanceof Error ? error.message : String(error);
     console.error("Error making Graph API request:", error);
